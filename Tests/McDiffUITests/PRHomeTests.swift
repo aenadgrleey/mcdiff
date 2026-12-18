@@ -110,19 +110,64 @@ final class PRHomeTests: XCTestCase {
     }
 
     @MainActor
-    func testEmptyAndFailureStatesRemainActionable() async throws {
+    func testEmptyInboxSearchAndClearUseCenteredActions() async throws {
         _ = NSApplication.shared
         let home = PRHomeController { _, _ in PRPage(items: [], totalCount: 0) }
+        var opened = false
+        home.onOpenComparison = { opened = true }
+        home.view.frame = NSRect(x: 0, y: 0, width: 1080, height: 680)
         home.refresh()
         await waitFor { !home.isLoading }
-        let text = descendants(home.view).compactMap { ($0 as? NSTextField)?.stringValue }.joined()
-        XCTAssertTrue(text.contains("No matching open pull requests"))
-        let failed = PRHomeController { _, _ in throw GitError("Offline; check your connection") }
-        failed.refresh()
-        await waitFor { !failed.isLoading }
-        let retry = try XCTUnwrap(descendants(failed.view).compactMap { $0 as? NSButton }.first { $0.title == "Retry" })
-        XCTAssertFalse(retry.isHidden)
-        XCTAssertTrue(retry.isEnabled)
+        func button(_ title: String) throws -> NSButton {
+            try XCTUnwrap(descendants(home.view).compactMap { $0 as? NSButton }
+                .first { $0.title == title && !$0.isHiddenOrHasHiddenAncestor })
+        }
+        try button("Open comparison…").performClick(nil)
+        XCTAssertTrue(opened)
+        let field = home.searchItem.searchField
+        field.stringValue = "missing"
+        home.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        XCTAssertTrue(home.isLoading)
+        await waitFor { !home.isLoading }
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            home.view.appearance = NSAppearance(named: appearance)
+            home.view.layoutSubtreeIfNeeded()
+            let title = try XCTUnwrap(descendants(home.view).compactMap { $0 as? NSTextField }
+                .first { $0.stringValue == "No matching open pull requests" })
+            let frame = title.convert(title.bounds, to: home.view)
+            XCTAssertEqual(frame.midX, home.view.bounds.midX, accuracy: 1)
+            XCTAssertEqual(frame.midY, home.view.bounds.midY, accuracy: 48)
+            let clear = try button("Clear search")
+            XCTAssertLessThan(clear.convert(clear.bounds, to: home.view).maxY, frame.minY)
+        }
+        try button("Clear search").performClick(nil)
+        XCTAssertEqual(field.stringValue, "")
+        XCTAssertEqual(home.inbox.query, "")
+        await waitFor { !home.isLoading }
+        XCTAssertTrue(descendants(home.view).contains { ($0 as? NSTextField)?.stringValue == "No open pull requests" })
+    }
+
+    @MainActor
+    func testAccountAndLoadingFailureActions() async throws {
+        _ = NSApplication.shared
+        let home = PRHomeController { _, _ in throw GitError("Offline") }
+        var attempts = 0
+        home.onAccountAction = { attempts += 1 }
+        func action(_ title: String) throws -> NSButton {
+            try XCTUnwrap(descendants(home.view).compactMap { $0 as? NSButton }
+                .first { $0.title == title && !$0.isHiddenOrHasHiddenAncestor })
+        }
+        home.setUnavailable(.signedOut)
+        try action("Sign in to GitHub").performClick(nil)
+        home.setUnavailable(.failed("Offline"))
+        try action("Retry").performClick(nil)
+        XCTAssertEqual(attempts, 2)
+        home.setUnavailable(nil)
+        home.refresh()
+        await waitFor { !home.isLoading }
+        try action("Retry").performClick(nil)
+        XCTAssertTrue(home.isLoading)
+        XCTAssertEqual(attempts, 2)
     }
 
     @MainActor

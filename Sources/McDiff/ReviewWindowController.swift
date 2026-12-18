@@ -31,14 +31,15 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
     private var commentEditor: CommentEditorController?
     private let diff = DiffViewport()
     private let comparisonWarning = ComparisonWarningView()
+    private let emptyReviewWarning = ComparisonWarningView()
     private let sidebar = ReviewSidebarTableView()
-    private let search = NSSearchField()
-    private let searchItem = NSSearchToolbarItem(itemIdentifier: .init("search"))
+    private let searchItem = ExpandingSearchItem(id: "search", title: "Search review", placeholder: "Search review…")
+    private var search: NSSearchField { searchItem.searchField }
     private var searchMatchingFiles: Set<Int>?
     private let spinner = NSProgressIndicator()
     private var reviewActions: NSToolbarItemGroup!
     private var finishButton: NSToolbarItem!
-    private var refreshButton: NSToolbarItem!
+    private let refreshButton = RefreshToolbarItem()
     private var commentsButton: NSToolbarItem!
     private var finishSheet: FinishReviewSheet?
     private var finishTask: Task<Void, Never>?
@@ -46,25 +47,25 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
     private var layoutButton: NSToolbarItem!
     private let splitController = NSSplitViewController()
     private var toolbarItems: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
-    private let toolbarOrder: [NSToolbarItem.Identifier] = [
-        .flexibleSpace, .init("home"), .init("refresh"), .init("sidebarDivider"),
-        .init("search"), .space, .init("status"), .flexibleSpace,
+    private static let reviewLeadingItems: [NSToolbarItem.Identifier] = [
+        .init("home"), .init("refresh")
+    ]
+    private let toolbarOrder = ReviewWindowController.reviewLeadingItems + [
+        .space, .init("search"), .flexibleSpace, .init("sidebarDivider"), .init("status"), .flexibleSpace,
         .init("wrap"), .space, .init("split"),
         .space, .init("navigation"), .space, .init("finish")
     ]
     private let emptyToolbarOrder: [NSToolbarItem.Identifier] = [
-        .init("welcomeSources"), .init("homeRefresh"), .init("status"), .flexibleSpace,
-        .init("pr-home-search"), .space, .init("account")
+        .init("open"), .init("recents"), .init("refresh"), .space,
+        .init("pr-home-search"), .flexibleSpace, .init("account")
     ]
-    private let loadingToolbarOrder: [NSToolbarItem.Identifier] = [
-        .init("home"), .init("status"), .flexibleSpace
-    ]
+    private let loadingToolbarOrder = ReviewWindowController.reviewLeadingItems + [.flexibleSpace]
     private let testsFilter = AnimatedCheckbox(checkboxWithTitle: "Tests", target: nil, action: nil)
     private let docsFilter = AnimatedCheckbox(checkboxWithTitle: "Documentation and non-code", target: nil, action: nil)
     private let noiseFilter = AnimatedCheckbox(checkboxWithTitle: "Generated and noise", target: nil, action: nil)
     private let whitespaceAndImportsFilter = AnimatedCheckbox(checkboxWithTitle: "Whitespace and imports", target: nil, action: nil)
     private let metaChangesFilter = AnimatedCheckbox(checkboxWithTitle: "Meta changes", target: nil, action: nil)
-    private enum Activity { case comparison, layout, search, account }
+    private enum Activity { case layout, search }
     private var activities: Set<Activity> = []
     private var busy: Bool {
         (screen == .review && reviewDestination.phase != .ready) || finishSheet != nil
@@ -90,10 +91,18 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         window.delegate = self
         buildUI()
         configureCallbacks()
-        home.setUnavailable("Checking GitHub sign-in…", clearResults: true)
+        home.setUnavailable(.checking)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
+    func windowDidBecomeKey(_ notification: Notification) {
+        home.searchItem.updateMagnifier(windowIsKey: true)
+        searchItem.updateMagnifier(windowIsKey: true)
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        home.searchItem.updateMagnifier(windowIsKey: false)
+        searchItem.updateMagnifier(windowIsKey: false)
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool { finishSheet == nil && settleDraft() }
 
     func start(store suppliedStore: ReviewStore? = nil, arguments: [String] = ProcessInfo.processInfo.arguments) {
@@ -144,14 +153,24 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         drop.onOpenPR = { [weak self] in self?.openPR($0) }
         drop.onPaste = { [weak self] in self?.openPR($0) }
         Style.pin(glass, in: drop)
-        let homeView = home.view
-        homeView.translatesAutoresizingMaskIntoConstraints = false
-        drop.addSubview(homeView)
+        for panel in [home.view, reviewDestination.view] {
+            panel.translatesAutoresizingMaskIntoConstraints = false
+            drop.addSubview(panel)
+            NSLayoutConstraint.activate([
+                panel.leadingAnchor.constraint(equalTo: drop.leadingAnchor),
+                panel.trailingAnchor.constraint(equalTo: drop.trailingAnchor),
+                panel.topAnchor.constraint(equalTo: drop.safeAreaLayoutGuide.topAnchor),
+                panel.bottomAnchor.constraint(equalTo: drop.bottomAnchor)
+            ])
+        }
+        // An empty comparison can still have multiple merge bases. Its
+        // full-window presentation hides the warning inside the diff pane.
+        emptyReviewWarning.translatesAutoresizingMaskIntoConstraints = false
+        drop.addSubview(emptyReviewWarning)
         NSLayoutConstraint.activate([
-            homeView.leadingAnchor.constraint(equalTo: drop.leadingAnchor),
-            homeView.trailingAnchor.constraint(equalTo: drop.trailingAnchor),
-            homeView.topAnchor.constraint(equalTo: drop.safeAreaLayoutGuide.topAnchor),
-            homeView.bottomAnchor.constraint(equalTo: drop.bottomAnchor)
+            emptyReviewWarning.leadingAnchor.constraint(equalTo: drop.leadingAnchor),
+            emptyReviewWarning.trailingAnchor.constraint(equalTo: drop.trailingAnchor),
+            emptyReviewWarning.topAnchor.constraint(equalTo: drop.safeAreaLayoutGuide.topAnchor)
         ])
         backdrop.view = drop
         window.contentViewController = backdrop
@@ -170,18 +189,13 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
             return item
         }
         _ = item("home", "Home", .home, #selector(showHome))
-        _ = item("homeRefresh", "Refresh pull requests", .refresh, #selector(refresh))
+        refreshButton.target = self
+        refreshButton.action = #selector(refresh)
+        toolbarItems[refreshButton.itemIdentifier] = refreshButton
         _ = item("account", "Sign in to GitHub", .account, #selector(accountAction))
         toolbarItems[home.searchItem.itemIdentifier] = home.searchItem
-        refreshButton = item("refresh", "Refresh", .refresh, #selector(refresh))
-        refreshButton.toolTip = "Refresh comparison (⌘R)"
-        let welcomeSources = NSToolbarItemGroup(itemIdentifier: .init("welcomeSources"),
-            images: [Icons.image(.folder), Icons.image(.recents)],
-            selectionMode: .momentary, labels: ["Open comparison", "Recent comparisons"],
-            target: self, action: #selector(welcomeSourceAction(_:)))
-        welcomeSources.isBordered = true
-        welcomeSources.autovalidates = false
-        toolbarItems[welcomeSources.itemIdentifier] = welcomeSources
+        item("open", "Open comparison", .folder, #selector(openComparison)).toolTip = "Open comparison (⌘O)"
+        _ = item("recents", "Recent comparisons", .recents, #selector(showRecent(_:)))
         let divider = NSTrackingSeparatorToolbarItem(identifier: .init("sidebarDivider"), splitView: splitController.splitView, dividerIndex: 0)
         toolbarItems[divider.itemIdentifier] = divider
         let navigation = NSToolbarItemGroup(itemIdentifier: .init("navigation"))
@@ -204,10 +218,7 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         finishButton = item("finish", "Finish review", .finish, #selector(finishReview), text: true)
         finishButton.style = .prominent
         finishButton.visibilityPriority = .high
-        for group in [welcomeSources, navigation] {
-            for subitem in group.subitems { subitem.toolTip = subitem.label }
-        }
-        welcomeSources.subitems[0].toolTip = "Open comparison (⌘O)"
+        for subitem in navigation.subitems { subitem.toolTip = subitem.label }
         navigation.subitems[1].toolTip = "Next file (⌥↓)"
         navigation.subitems[2].toolTip = "Previous file (⌥↑)"
         navigation.subitems[3].toolTip = "Mark reviewed and go to the next unreviewed file (⌘J)"
@@ -217,14 +228,9 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         context.view = spinner; context.label = "Loading"; context.visibilityPriority = .high
         context.isBordered = false
         toolbarItems[context.itemIdentifier] = context
-        search.placeholderString = "Search review…"
         search.cell?.lineBreakMode = .byTruncatingTail
         search.delegate = self
         search.sendsSearchStringImmediately = true
-        searchItem.searchField = search
-        Icons.configureSearchField(search)
-        searchItem.preferredWidthForSearchField = 380
-        searchItem.label = "Search review"
         searchItem.toolTip = "Search paths and displayed text (⌘F)"
         search.toolTip = "Search paths and displayed text (⌘F); Return / Shift-Return navigates matches"
         toolbarItems[searchItem.itemIdentifier] = searchItem
@@ -246,25 +252,21 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? { toolbarItems[itemIdentifier] }
     private func updateComparisonPresentation() {
         let hasComparison = screen == .review
-        splitController.splitViewItems.first?.isCollapsed = !isReviewReady || files.isEmpty
-        splitController.view.isHidden = !hasComparison
+        let showDiff = isReviewReady && !files.isEmpty
+        splitController.view.isHidden = !showDiff
         home.view.isHidden = hasComparison
-        diff.isHidden = !isReviewReady || files.isEmpty
-        comparisonWarning.configure(snapshot: isReviewReady ? snapshot : nil)
-        reviewDestination.view.isHidden = !hasComparison || (isReviewReady && !files.isEmpty)
+        diff.isHidden = !showDiff
+        comparisonWarning.configure(snapshot: showDiff ? snapshot : nil)
+        emptyReviewWarning.configure(snapshot: isReviewReady && files.isEmpty ? snapshot : nil)
+        reviewDestination.view.isHidden = !hasComparison || showDiff
         guard let toolbar = window?.toolbar else { return }
-        let order = hasComparison ? (isReviewReady ? toolbarOrder : loadingToolbarOrder) : emptyToolbarOrder
-        guard toolbar.items.map(\.itemIdentifier) != order else { return }
-        for index in toolbar.items.indices.reversed() { toolbar.removeItem(at: index) }
-        for (index, identifier) in order.enumerated() {
-            toolbar.insertItem(withItemIdentifier: identifier, at: index)
-        }
-    }
-    @objc private func welcomeSourceAction(_ sender: NSToolbarItemGroup) {
-        switch sender.selectedIndex {
-        case 0: openComparison()
-        case 1: showRecent(sender)
-        default: break
+        let order = toolbarDefaultItemIdentifiers(toolbar)
+        let current = toolbar.items.map(\.itemIdentifier)
+        let shared = zip(current, order).prefix { $0 == $1 }.count
+        // Keep the native leading buttons mounted when the review becomes ready.
+        for index in current.indices.dropFirst(shared).reversed() { toolbar.removeItem(at: index) }
+        for index in order.indices.dropFirst(shared) {
+            toolbar.insertItem(withItemIdentifier: order[index], at: index)
         }
     }
     private func installReviewMenu() {
@@ -351,18 +353,19 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
             diff.topAnchor.constraint(equalTo: content.topAnchor),
             diff.bottomAnchor.constraint(equalTo: content.bottomAnchor)
         ])
-        Style.pin(reviewDestination.view, in: content)
         return main
     }
     private func configureCallbacks() {
         reviewDestination.onStateChange = { [weak self] in
             guard let self else { return }
-            self.setActivity(.comparison, active: self.screen == .review && self.reviewDestination.phase == .loading)
             self.updateComparisonPresentation()
             self.updateActions()
         }
         reviewDestination.onHome = { [weak self] in self?.showHome() }
+        home.onLoadingChange = { [weak self] in self?.updateRefresh() }
         home.onOpenPR = { [weak self] in self?.openPR($0) }
+        home.onAccountAction = { [weak self] in self?.refresh() }
+        home.onOpenComparison = { [weak self] in self?.openComparison() }
         home.onResume = { [weak self] in self?.resumeReview() }
         home.onAuthenticationRequired = { [weak self] in self?.setAccount(.signedOut) }
         diff.isReviewed = { [weak self] in self?.isReviewed($0) ?? false }
@@ -555,8 +558,8 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         preferences = updated
         snapshot = review.snapshot
         progress = review.progress
-        search.stringValue = ""
-        search.placeholderString = Self.searchPlaceholder(for: review.snapshot)
+        searchItem.endSearchInteraction()
+        searchItem.placeholder = Self.searchPlaceholder(for: review.snapshot)
         search.toolTip = "\(review.snapshot.title)\nSearch paths and displayed text (⌘F)"
         searchItem.toolTip = search.toolTip
         home.resumeTitle = review.snapshot.title
@@ -612,7 +615,7 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         }
         finishButton?.isEnabled = snapshot != nil && !busy
         diff.finishReviewEnabled = isReviewReady && !busy
-        refreshButton?.isEnabled = snapshot != nil && !busy
+        updateRefresh()
         let commentCount = isReviewReady ? progress.comments.count : 0
         commentsButton?.toolTip = "\(commentCount) comments"
         commentsButton?.badge = .count(commentCount)
@@ -620,6 +623,17 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         wrapButton?.isEnabled = !busy
         layoutButton?.isEnabled = snapshot != nil && !busy
         searchItem.isEnabled = isReviewReady
+    }
+    private func updateRefresh() {
+        if screen == .home {
+            let checking: Bool
+            if case .checking = account { checking = true } else { checking = false }
+            refreshButton.update(home: true, loading: home.isLoading || checking, enabled: true)
+        } else {
+            let phase = reviewDestination.phase
+            refreshButton.update(home: false, loading: phase == .loading,
+                                 enabled: finishSheet == nil && (phase == .ready || phase == .failed))
+        }
     }
     private func setActivity(_ activity: Activity, active: Bool) {
         if active { activities.insert(activity) } else { activities.remove(activity) }
@@ -765,6 +779,7 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
     @objc private func previousFile() { if screen == .review, !busy, focused > 0 { diff.navigate(to: focused - 1) } }
     @objc private func nextFile() { if screen == .review, !busy, focused + 1 < files.count { diff.navigate(to: focused + 1) } }
     @objc private func refresh() {
+        guard refreshButton.isEnabled, window?.attachedSheet == nil else { return }
         if screen == .home {
             switch account {
             case .signedIn: home.refresh()
@@ -940,8 +955,7 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         commentEditor = nil
         files = []
         focused = 0
-        search.stringValue = ""
-        search.placeholderString = "Search review…"
+        searchItem.endSearchInteraction()
         searchMatchingFiles = nil
         diff.expanded = []
         diff.markdownContent = [:]
@@ -952,6 +966,7 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         diff.search(query: "")
         home.resumeTitle = nil
         screen = .home
+        updateRefresh()
         rebuildSidebar()
         updateComparisonPresentation()
         window?.title = "McDiff"
@@ -985,7 +1000,8 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
     }
     @objc private func findInReview() {
         guard screen == .home || isReviewReady else { return }
-        (screen == .home ? home.searchItem : searchItem).beginSearchInteraction()
+        if screen == .home { home.searchItem.beginSearchInteraction() }
+        else { searchItem.beginSearchInteraction() }
     }
 
     @objc func paste(_ sender: Any?) {
@@ -1033,7 +1049,7 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
                     self.continuePendingPR()
                 } else {
                     self.setAccount(.failed)
-                    self.home.setUnavailable("Couldn’t check GitHub sign-in. Refresh to retry.\n\(error.localizedDescription)")
+                    self.home.setUnavailable(.failed(error.localizedDescription))
                     if self.screen == .review, case .pullRequest = self.reviewDestination.intent {
                         self.reviewDestination.fail("Couldn’t check GitHub sign-in.\n\(error.localizedDescription)",
                                                     actionTitle: "Retry") { [weak self] in self?.bootstrapAccount() }
@@ -1050,17 +1066,15 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         accountPopover = nil
         let item = toolbarItems[.init("account")]
         item?.image = Icons.image(.account)
-        setActivity(.account, active: false)
         item?.isEnabled = true
         switch value {
         case .checking:
-            setActivity(.account, active: true)
             item?.label = "Checking GitHub sign-in"
             item?.isEnabled = false
-            home.setUnavailable("Checking GitHub sign-in…")
+            home.setUnavailable(.checking)
         case .signedOut:
             item?.label = "Sign in to GitHub"
-            home.setUnavailable("Sign in to GitHub to see your open pull requests.", clearResults: true)
+            home.setUnavailable(.signedOut)
         case .signedIn(let user):
             item?.label = "GitHub account (@\(user.login))"
             let profile = GitHubProfileController(user: user) { [weak self] in
@@ -1072,12 +1086,13 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
             popover.contentViewController = profile
             accountPopover = popover
             loadAvatar(user, profile: profile)
-            home.setUnavailable(nil, clearResults: true)
+            home.setUnavailable(nil)
             home.refresh()
         case .failed:
             item?.label = "Retry GitHub sign-in"
         }
         item?.toolTip = item?.label
+        updateRefresh()
     }
 
     @objc private func accountAction() {
@@ -1147,8 +1162,8 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         case #selector(openComparison), #selector(openRecent(_:)), #selector(showRecent(_:)):
             return screen == .home && !busy && window?.attachedSheet == nil
         case #selector(refresh):
-            return !busy && window?.attachedSheet == nil
-        case #selector(findInReview): return screen == .home || isReviewReady
+            return refreshButton.isEnabled && window?.attachedSheet == nil
+        case #selector(findInReview): return screen == .home ? home.searchItem.isEnabled : isReviewReady
         case #selector(finishReview):
             return isReviewReady && !busy && !(window?.firstResponder is NSTextView)
                 && !(NSApp.keyWindow?.firstResponder is NSTextView)
@@ -1164,7 +1179,13 @@ final class ReviewWindowController: NSWindowController, NSTableViewDataSource, N
         diff.search(query: search.stringValue)
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        guard isReviewReady, control === search, commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        guard isReviewReady, control === search else { return false }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            searchItem.endSearchInteraction()
+            diff.search(query: "")
+            return true
+        }
+        guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
         diff.nextSearchMatch(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
         return true
     }

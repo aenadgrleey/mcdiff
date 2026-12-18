@@ -69,14 +69,19 @@ final class ReviewDestinationTests: XCTestCase {
         var homes = 0
         destination.onHome = { homes += 1 }
         destination.enter(.local(.init(repository: "missing", base: "main")))
+        func visibleButtons() -> [NSButton] {
+            descendants(destination.view).compactMap { $0 as? NSButton }.filter { !$0.isHiddenOrHasHiddenAncestor }
+        }
+        XCTAssertTrue(visibleButtons().isEmpty)
         destination.performLoad(message: "Loading", operation: { throw GitError("The checkout was moved.") },
                          accept: { _ in XCTFail("Failed load must not install content") },
                          recover: { retries += 1 })
         XCTAssertEqual(destination.phase, .loading)
+        XCTAssertTrue(visibleButtons().isEmpty)
         try await waitFor { destination.phase == .failed }
         let labels = descendants(destination.view).compactMap { $0 as? NSTextField }
         XCTAssertTrue(labels.contains { $0.stringValue == "The checkout was moved." })
-        let buttons = descendants(destination.view).compactMap { $0 as? NSButton }
+        let buttons = visibleButtons()
         try XCTUnwrap(buttons.first { $0.title == "Retry" }).performClick(nil)
         try XCTUnwrap(buttons.first { $0.title == "Home" }).performClick(nil)
         XCTAssertEqual(retries, 1)
@@ -87,14 +92,15 @@ final class ReviewDestinationTests: XCTestCase {
     @MainActor
     func testLocalNavigationIsImmediateAndFailureRetriesWithoutAlert() async throws {
         _ = NSApplication.shared
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("repo")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        defer { try? FileManager.default.removeItem(at: root) }
         let controller = ReviewWindowController(github: testGitHubClient())
         let window = try XCTUnwrap(controller.window)
         window.isReleasedWhenClosed = false
         defer { window.delegate = nil; controller.close() }
-        controller.start(store: try ReviewStore(directory: directory.appendingPathComponent("store")), arguments: [])
+        controller.start(store: try ReviewStore(directory: root.appendingPathComponent("store")), arguments: [])
         controller.load(.init(repository: directory.path, base: "main"))
         XCTAssertEqual(controller.screen, .review)
         XCTAssertEqual(controller.reviewDestination.phase, .loading)
@@ -102,7 +108,10 @@ final class ReviewDestinationTests: XCTestCase {
         XCTAssertTrue(controller.home.view.isHidden)
         XCTAssertFalse(controller.reviewDestination.view.isHidden)
         XCTAssertFalse(window.isVisible)
+        let refresh = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? RefreshToolbarItem }.first)
+        XCTAssertFalse(refresh.isEnabled)
         try await waitFor { controller.reviewDestination.phase == .failed }
+        XCTAssertTrue(refresh.isEnabled)
         XCTAssertNil(window.attachedSheet)
         try await Task.detached {
             _ = try ProcessRunner.run("git", ["init", "-b", "main"], directory: directory.path)
@@ -113,7 +122,16 @@ final class ReviewDestinationTests: XCTestCase {
             .first { $0.title == "Retry" })
         retry.performClick(nil)
         XCTAssertEqual(controller.reviewDestination.phase, .loading)
+        XCTAssertFalse(refresh.isEnabled)
         try await waitFor { controller.isReviewReady }
+        XCTAssertTrue(refresh.isEnabled)
+        XCTAssertTrue(window.toolbar?.items.contains { $0 === refresh } == true)
+        controller.perform(try XCTUnwrap(refresh.action))
+        XCTAssertFalse(refresh.isEnabled)
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(window.toolbar?.visibleItems?.contains { $0 === refresh } == true)
+        try await waitFor { controller.isReviewReady }
+        XCTAssertTrue(refresh.isEnabled)
         XCTAssertFalse(controller.reviewDestination.view.isHidden)
         XCTAssertTrue(descendants(controller.reviewDestination.view).compactMap { $0 as? NSTextField }
             .contains { $0.stringValue == "No changes in this comparison." })
@@ -184,13 +202,30 @@ final class ReviewDestinationTests: XCTestCase {
         XCTAssertEqual(controller.reviewDestination.phase, .waiting)
         XCTAssertTrue(controller.home.view.isHidden)
         XCTAssertNil(window.attachedSheet)
+        let chrome = try XCTUnwrap(window.contentView?.superview)
+        func toolbarFrames() throws -> [NSRect] {
+            chrome.layoutSubtreeIfNeeded()
+            return try ["Home", "Refresh comparison (⌘R)"].map { help in
+                let button = try XCTUnwrap(descendants(chrome).first {
+                    $0.toolTip == help && !$0.isDescendant(of: window.contentView!)
+                })
+                return chrome.convert(button.bounds, from: button)
+            }
+        }
+        let waiting = try toolbarFrames()
+        let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
+        let gap = waiting[0].minX - chrome.convert(zoom.bounds, from: zoom).maxX
+        XCTAssertTrue((0...24).contains(gap), "Home should follow the window controls, gap: \(gap)")
+        XCTAssertEqual(waiting[0].maxX, waiting[1].minX, accuracy: 1)
         try await waitFor { controller.reviewDestination.phase == .failed }
+        XCTAssertEqual(try toolbarFrames(), waiting)
         let labels = descendants(controller.reviewDestination.view).compactMap { $0 as? NSTextField }
         XCTAssertTrue(labels.contains { $0.stringValue.contains("Saved credentials are inaccessible") })
         let retry = try XCTUnwrap(descendants(controller.reviewDestination.view).compactMap { $0 as? NSButton }
             .first { $0.title == "Retry" })
         retry.performClick(nil)
         XCTAssertEqual(controller.reviewDestination.phase, .waiting)
+        XCTAssertEqual(try toolbarFrames(), waiting)
         try await waitFor { controller.reviewDestination.phase == .failed && credentials.reads == 2 }
         controller.showHome()
         controller.bootstrapAccount()
@@ -239,6 +274,7 @@ final class ReviewDestinationTests: XCTestCase {
         destination.load(store: try ReviewStore(directory: directory.appendingPathComponent(".git/reviews")),
                          github: client, checkout: directory.path, accept: { accepted = $0 })
         XCTAssertEqual(destination.phase, .loading)
+        XCTAssertFalse(descendants(destination.view).contains { $0 is NSButton && !$0.isHiddenOrHasHiddenAncestor })
         XCTAssertEqual(descendants(destination.view).compactMap { $0 as? NSTextField }
             .filter { !$0.isHidden }.map(\.stringValue), ["Loading review…"])
         try await waitFor { destination.phase == .ready || destination.phase == .failed }

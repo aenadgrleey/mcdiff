@@ -13,12 +13,12 @@ final class EmptyReviewTests: XCTestCase {
         content.view.layoutSubtreeIfNeeded()
         split.view.layoutSubtreeIfNeeded()
 
-        XCTAssertTrue(split.splitViewItems[0].isCollapsed)
         XCTAssertTrue(split.view.isHidden)
         let main = controller.home.view
         XCTAssertEqual(main.frame.width, content.view.bounds.width, accuracy: 1)
-        let groups = window.toolbar?.items.compactMap { $0 as? NSToolbarItemGroup } ?? []
-        XCTAssertEqual(groups.flatMap(\.subitems).map(\.label), ["Open comparison", "Recent comparisons"])
+        let actions = window.toolbar?.items.filter { ["open", "recents"].contains($0.itemIdentifier.rawValue) } ?? []
+        XCTAssertEqual(actions.map(\.label), ["Open comparison", "Recent comparisons"])
+        XCTAssertTrue(actions.allSatisfy { $0.isEnabled && $0.action != nil })
         XCTAssertTrue(window.toolbar?.items.contains { $0 === controller.home.searchItem } ?? false)
     }
 

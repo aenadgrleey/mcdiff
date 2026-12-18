@@ -13,7 +13,7 @@ final class PRInbox {
 
     private let loader: Loader
     private let store = InboxStore()
-    private var query = ""
+    private(set) var query = ""
     private var generation = UUID()
     private var request = UUID()
     private var task: Task<Void, Never>?
@@ -53,6 +53,7 @@ final class PRInbox {
         previousTask?.cancel()
         generation = UUID()
         request = UUID()
+        query = ""
         count = 0
         visible = 0..<PRPage.pageSize
         projection.removeAll()

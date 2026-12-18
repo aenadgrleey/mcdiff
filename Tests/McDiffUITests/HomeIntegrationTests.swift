@@ -63,6 +63,42 @@ final class HomeIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeRefreshDisablesButtonAndShortcutUntilSuccessOrError() async throws {
+        _ = NSApplication.shared
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = profileSession()
+        defer { session.invalidateAndCancel() }
+        let local = GitHubLocalAuth(choice: { .automatic }, remember: { _ in },
+                                    credential: { ("test", .githubCLI) })
+        let controller = ReviewWindowController(github: GitHubClient(clientID: "test", session: session,
+            credentials: EmptyHomeCredentials(), localAuth: local))
+        let window = try XCTUnwrap(controller.window)
+        defer { window.delegate = nil; controller.close() }
+        controller.start(store: try ReviewStore(directory: directory), arguments: [])
+        let refresh = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? RefreshToolbarItem }.first)
+        let action = try XCTUnwrap(refresh.action)
+        let menu = NSMenuItem(title: "Refresh", action: action, keyEquivalent: "r")
+        XCTAssertFalse(refresh.isEnabled)
+        await waitFor { controller.home.inbox.count == 1 && refresh.isEnabled }
+        controller.perform(action)
+        XCTAssertTrue(controller.home.isLoading)
+        XCTAssertFalse(refresh.isEnabled)
+        XCTAssertFalse(controller.validateMenuItem(menu))
+        controller.perform(action)
+        await waitFor { !controller.home.isLoading }
+        XCTAssertTrue(refresh.isEnabled)
+        XCTAssertTrue(controller.validateMenuItem(menu))
+        controller.home.searchItem.searchField.stringValue = "repo:"
+        controller.home.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        XCTAssertFalse(refresh.isEnabled)
+        await waitFor { controller.home.inbox.error != nil }
+        XCTAssertTrue(refresh.isEnabled)
+        await waitFor { refresh.image === Icons.image(.refresh) }
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
     func testSignedInAvatarOffersProfileBeforeStartingAnotherSignIn() async throws {
         _ = NSApplication.shared
         let directory = try temporaryDirectory()
@@ -182,8 +218,7 @@ final class HomeIntegrationTests: XCTestCase {
         XCTAssertEqual(controller.home.inbox.count, 0)
         XCTAssertTrue(window.toolbar!.items.contains { $0 === controller.home.searchItem })
         XCTAssertFalse(window.toolbar!.items.contains { $0.itemIdentifier.rawValue == "navigation" })
-        XCTAssertTrue(window.toolbar!.items.compactMap { $0 as? NSToolbarItemGroup }
-            .flatMap(\.subitems).contains { $0.label == "Open comparison" && $0.isEnabled })
+        XCTAssertTrue(window.toolbar!.items.contains { $0.label == "Open comparison" && $0.isEnabled })
         let hiddenAction = NSMenuItem(title: "", action: NSSelectorFromString("markAndNext"), keyEquivalent: "")
         XCTAssertFalse(controller.validateMenuItem(hiddenAction))
         controller.perform(NSSelectorFromString("markAndNext"))
@@ -239,7 +274,7 @@ final class HomeIntegrationTests: XCTestCase {
             if await loader.waiting { break }
             try? await Task.sleep(for: .milliseconds(5))
         }
-        home.setUnavailable("Sign in to GitHub", clearResults: true)
+        home.setUnavailable(.signedOut)
         await loader.finish([PRSummary(pr: try GitHubPR.parse("https://github.com/org/repo/pull/1"),
             title: "Private PR", createdAt: Date(), isDraft: true)])
         try? await Task.sleep(for: .milliseconds(50))

@@ -5,6 +5,67 @@ import XCTest
 
 final class HomeLayoutTests: XCTestCase {
     @MainActor
+    func testSearchExpandsInPlaceAndClosesOnEscapeOrEmptyBlur() async throws {
+        _ = NSApplication.shared
+        let controller = ReviewWindowController(github: testGitHubClient())
+        let window = try XCTUnwrap(controller.window)
+        defer { window.delegate = nil; controller.close() }
+        let chrome = try XCTUnwrap(window.contentView?.superview)
+        controller.home.setUnavailable(nil)
+        let item = controller.home.searchItem
+        let toolbar = try XCTUnwrap(window.toolbar)
+        let position = try XCTUnwrap(toolbar.items.firstIndex { $0 === item })
+        XCTAssertEqual(toolbar.items[position - 1].itemIdentifier, .space)
+        XCTAssertEqual(toolbar.items[position - 2].itemIdentifier.rawValue, "refresh")
+        let field = item.searchField
+        let glass = try XCTUnwrap(item.view)
+        for width in [1080, 1440] {
+            window.setContentSize(NSSize(width: width, height: 720))
+            chrome.layoutSubtreeIfNeeded()
+            let resting = glass.convert(glass.bounds, to: chrome)
+            let magnifier = field.convert(field.searchButtonBounds, to: chrome)
+            XCTAssertEqual(magnifier.midX, resting.midX, accuracy: 1)
+            XCTAssertEqual(resting.width, resting.height, accuracy: 1)
+            if width == 1080 {
+                XCTAssertTrue(window.makeFirstResponder(field))
+            } else {
+                controller.perform(NSSelectorFromString("findInReview"))
+            }
+            for _ in 0..<50 where glass.frame.width != 320 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            chrome.layoutSubtreeIfNeeded()
+            let opened = glass.convert(glass.bounds, to: chrome)
+            XCTAssertEqual(field.convert(field.searchButtonBounds, to: chrome).midX, magnifier.midX, accuracy: 1)
+            XCTAssertEqual(opened.minX, resting.minX, accuracy: 1)
+            XCTAssertTrue(item.isOpen)
+            let textView = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            let editorFrame = textView.convert(textView.bounds, to: field)
+            XCTAssertLessThanOrEqual(editorFrame.maxX, field.cancelButtonBounds.minX + 1)
+            XCTAssertGreaterThanOrEqual(editorFrame.minX, field.searchButtonBounds.maxX)
+            XCTAssertGreaterThan(editorFrame.width, 240)
+            XCTAssertEqual(glass.frame.width, 320, accuracy: 1)
+            XCTAssertTrue(toolbar.items[position] === item)
+            XCTAssertTrue(toolbar.visibleItems?.contains { $0.itemIdentifier.rawValue == "refresh" } == true)
+            if width == 1080 {
+                field.stringValue = "example"
+                XCTAssertTrue(controller.home.control(field, textView: textView,
+                                                       doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+            } else {
+                window.makeFirstResponder(controller.home.table)
+            }
+            for _ in 0..<50 where glass.frame.width != resting.width {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertFalse(item.isOpen)
+            XCTAssertEqual(field.stringValue, "")
+            chrome.layoutSubtreeIfNeeded()
+            XCTAssertEqual(glass.frame.width, resting.width, accuracy: 1)
+            XCTAssertFalse(window.isVisible)
+        }
+    }
+
+    @MainActor
     func testListFillsHomeThroughResumeRemovalAndHiddenResize() async throws {
         _ = NSApplication.shared
         let rows = try (1...100).map {
@@ -70,7 +131,7 @@ final class HomeLayoutTests: XCTestCase {
             assertListFillsHome()
             XCTAssertEqual(home.scroll.contentView.bounds.origin, origin)
         }
-        home.setUnavailable("Sign in to GitHub")
+        home.setUnavailable(.signedOut)
         assertListFillsHome()
         XCTAssertEqual(home.table.numberOfRows, 0)
         XCTAssertFalse(window.isVisible)

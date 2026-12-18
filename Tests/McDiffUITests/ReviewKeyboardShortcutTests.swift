@@ -119,7 +119,7 @@ final class ReviewKeyboardShortcutTests: XCTestCase {
         XCTAssertNil(try store.loadProgress(identity: snapshot.identity).reviewed[documentation.path])
         XCTAssertEqual(sidebar.selectedRow, 0, "An automatically reviewed current file must still advance")
 
-        let search = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? NSSearchToolbarItem }
+        let search = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? ExpandingSearchItem }
             .first { $0.itemIdentifier.rawValue == "search" }?.searchField)
         XCTAssertTrue(window.makeFirstResponder(search))
         let editor = try XCTUnwrap(search.currentEditor() as? NSTextView)

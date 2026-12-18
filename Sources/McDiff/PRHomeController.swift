@@ -4,28 +4,35 @@ import McDiffCore
 @MainActor
 final class PRHomeController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     typealias Loader = PRInbox.Loader
-    let searchItem = NSSearchToolbarItem(itemIdentifier: NSToolbarItem.Identifier("pr-home-search"))
+    let searchItem = ExpandingSearchItem(id: "pr-home-search", title: "Search pull requests", placeholder: "Search my pull requests")
+    var onLoadingChange: (() -> Void)?
     var onOpenPR: ((String) -> Void)?
     var onResume: (() -> Void)?
     var onAuthenticationRequired: (() -> Void)?
     var resumeTitle: String? { didSet { updateResume() } }
-    private var unavailableMessage: String?
+    enum Unavailable { case checking, signedOut, failed(String) }
+    private var unavailable: Unavailable?
+    var onAccountAction: (() -> Void)?
+    var onOpenComparison: (() -> Void)?
     let inbox: PRInbox
     var isLoading: Bool { inbox.isLoading }
 
-    func setUnavailable(_ message: String?, clearResults: Bool = false) {
-        unavailableMessage = message
-        if clearResults || message != nil { inbox.clear() }
-        _ = view
-        reloadResults()
+    func setUnavailable(_ state: Unavailable?) {
+        unavailable = state
+        browserError = nil
+        searchItem.endSearchInteraction()
+        searchItem.isEnabled = state == nil
+        searchItem.searchField.isEnabled = state == nil
+        searchItem.updateMagnifier(windowIsKey: searchItem.searchField.window?.isKeyWindow == true)
+        inbox.clear()
     }
 
+    private let placeholder = HomePlaceholder()
     private let openBrowser: (URL) -> Bool
     let table: NSTableView = PRHomeTable()
     let scroll = NSScrollView()
     private let status = NSTextField(wrappingLabelWithString: "")
     private let feedback = NSStackView()
-    private let spinner = NSProgressIndicator()
     private let retryButton = NSButton(title: "Retry", target: nil, action: nil)
     private let resumeButton = NSButton(title: "", target: nil, action: nil)
     private var browserError: String?
@@ -37,11 +44,9 @@ final class PRHomeController: NSViewController, NSTableViewDataSource, NSTableVi
         super.init(nibName: nil, bundle: nil)
         inbox.onChange = { [weak self] in self?.reloadResults() }
         inbox.onAuthenticationRequired = { [weak self] in self?.onAuthenticationRequired?() }
-        searchItem.searchField.placeholderString = "Search my pull requests"
         searchItem.searchField.delegate = self
         searchItem.searchField.sendsSearchStringImmediately = true
-        Icons.configureSearchField(searchItem.searchField)
-        searchItem.toolTip = "Search your open pull requests on GitHub. GitHub returns up to 1,000 results per search."
+        searchItem.searchField.toolTip = "Search your open pull requests on GitHub (⌘F). GitHub returns up to 1,000 results per search."
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -51,15 +56,12 @@ final class PRHomeController: NSViewController, NSTableViewDataSource, NSTableVi
         view = NSView()
         configure(retryButton, action: #selector(retry), tooltip: "Retry loading pull requests")
         configure(resumeButton, action: #selector(resume), tooltip: "Return to the current review")
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
         status.font = .systemFont(ofSize: 12)
         status.textColor = .secondaryLabelColor
         status.isSelectable = true
         status.maximumNumberOfLines = 0
 
-        for child in [spinner, status, retryButton] { feedback.addArrangedSubview(child) }
+        for child in [status, retryButton] { feedback.addArrangedSubview(child) }
         feedback.alignment = .top
         feedback.spacing = 12
         feedback.setContentHuggingPriority(.required, for: .vertical)
@@ -106,23 +108,42 @@ final class PRHomeController: NSViewController, NSTableViewDataSource, NSTableVi
         for child in [feedback, scroll] {
             child.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         }
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(placeholder)
+        NSLayoutConstraint.activate([
+            placeholder.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            placeholder.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
         updateResume()
         render()
     }
 
     @objc func refresh() {
-        guard unavailableMessage == nil else { return }
+        guard unavailable == nil else { return }
         _ = view
         browserError = nil
         inbox.refresh()
     }
     @objc func retry() { inbox.retry() }
 
-    func controlTextDidChange(_ obj: Notification) {
-        guard unavailableMessage == nil else { return }
+    private func clearSearch() {
+        searchItem.endSearchInteraction()
+        search()
+    }
+
+    func controlTextDidChange(_ obj: Notification) { search() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+        guard command == #selector(NSResponder.cancelOperation(_:)) else { return false }
+        clearSearch()
+        return true
+    }
+
+    private func search() {
+        guard unavailable == nil else { return }
         browserError = nil
         scroll.contentView.scroll(to: .zero)
-        inbox.search(searchItem.searchField.stringValue)
+        inbox.search(searchItem.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     override func viewDidLayout() {
@@ -135,13 +156,14 @@ final class PRHomeController: NSViewController, NSTableViewDataSource, NSTableVi
     }
 
     @objc private func viewportChanged() {
-        guard unavailableMessage == nil, inbox.count > 0 else { return }
+        guard unavailable == nil, inbox.count > 0 else { return }
         let visible = table.rows(in: scroll.contentView.bounds)
         guard visible.location != NSNotFound, visible.length > 0 else { return }
         inbox.show(visible.location..<NSMaxRange(visible))
     }
 
     private func reloadResults() {
+        onLoadingChange?()
         guard isViewLoaded else { return }
         if table.numberOfRows != inbox.count { table.reloadData() }
         else {
@@ -156,21 +178,36 @@ final class PRHomeController: NSViewController, NSTableViewDataSource, NSTableVi
     }
 
     private func render() {
-        if isLoading {
-            spinner.startAnimation(nil)
-            status.stringValue = inbox.count == 0 ? "Loading pull requests…" : ""
-        } else {
-            spinner.stopAnimation(nil)
-            if let unavailableMessage { status.stringValue = unavailableMessage }
-            else if let error = browserError ?? inbox.error { status.stringValue = error }
-            else if inbox.count == 0 { status.stringValue = "No matching open pull requests." }
-            else {
-                status.stringValue = ""
-            }
+        let hasRows = inbox.count > 0
+        placeholder.isHidden = hasRows
+        // A failed preload or browser link should leave the current rows usable.
+        status.stringValue = hasRows ? (browserError ?? inbox.error ?? "") : ""
+        retryButton.isHidden = !hasRows || inbox.error == nil
+        feedback.isHidden = status.stringValue.isEmpty
+        guard !hasRows else { return }
+
+        switch unavailable {
+        case .checking:
+            placeholder.show("Checking GitHub sign-in…")
+        case .signedOut:
+            placeholder.show("Sign in to GitHub", symbol: "person.crop.circle",
+                             detail: "Local comparisons are available without signing in.",
+                             button: "Sign in to GitHub", action: onAccountAction)
+        case .failed(let reason):
+            placeholder.show("Couldn’t check GitHub sign-in", symbol: "exclamationmark.triangle",
+                             detail: reason, button: "Retry", action: onAccountAction)
+        case nil where isLoading:
+            placeholder.show(inbox.query.isEmpty ? "Loading pull requests…" : "Searching GitHub…")
+        case nil where inbox.error != nil:
+            placeholder.show("Couldn’t load pull requests", symbol: "exclamationmark.triangle",
+                             detail: inbox.error, button: "Retry") { [weak self] in self?.retry() }
+        case nil where !inbox.query.isEmpty:
+            placeholder.show("No matching open pull requests", symbol: "doc.text.magnifyingglass",
+                             button: "Clear search") { [weak self] in self?.clearSearch() }
+        case nil:
+            placeholder.show("No open pull requests", symbol: "tray",
+                             button: "Open comparison…", action: onOpenComparison)
         }
-        retryButton.isHidden = inbox.error == nil
-        feedback.isHidden = status.stringValue.isEmpty && !isLoading
-        retryButton.isEnabled = !isLoading
     }
 
     private func configure(_ button: NSButton, action: Selector, tooltip: String) {
@@ -216,6 +253,58 @@ final class PRHomeController: NSViewController, NSTableViewDataSource, NSTableVi
         cell.onOpenGitHub = summary.map { summary in { [weak self] in self?.openOnGitHub(summary.pr) } }
         return cell
     }
+}
+
+private final class HomePlaceholder: NSStackView {
+    private let icon = NSImageView()
+    private let spinner = NSProgressIndicator()
+    private let heading = Style.label("", size: 16, weight: .medium)
+    private let progress = Style.label("", color: .secondaryLabelColor)
+    private lazy var loading = Style.stack([spinner, progress])
+    private let detail = NSTextField(wrappingLabelWithString: "")
+    private lazy var button = Style.button("", target: self, action: #selector(performAction))
+    private var action: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .centerX
+        spacing = 12
+        detachesHiddenViews = true
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        icon.symbolConfiguration = .init(pointSize: 30, weight: .regular)
+        icon.contentTintColor = .secondaryLabelColor
+        detail.textColor = .secondaryLabelColor
+        detail.font = .systemFont(ofSize: 13)
+        detail.alignment = .center
+        detail.isSelectable = true
+        detail.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        button.borderShape = .capsule
+        for child in [loading, icon, heading, detail, button] { addArrangedSubview(child) }
+        setCustomSpacing(9, after: icon)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func show(_ title: String, symbol: String? = nil, detail text: String? = nil,
+              button label: String? = nil, action: (() -> Void)? = nil) {
+        self.action = action
+        loading.isHidden = symbol != nil
+        progress.stringValue = symbol == nil ? title : ""
+        heading.isHidden = symbol == nil
+        heading.stringValue = symbol == nil ? "" : title
+        icon.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        icon.isHidden = symbol == nil
+        if symbol == nil { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        detail.stringValue = text ?? ""
+        detail.isHidden = text == nil
+        button.title = label ?? ""
+        button.toolTip = label
+        button.isHidden = label == nil
+    }
+
+    @objc private func performAction() { action?() }
 }
 
 private final class PRSummaryRow: NSTableRowView {

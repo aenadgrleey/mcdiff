@@ -110,7 +110,7 @@ final class ReviewCheckboxTests: XCTestCase {
         let failedHeader = try XCTUnwrap(viewport.table.view(atColumn: 0, row: header, makeIfNecessary: true))
         XCTAssertEqual(failedHeader.subviews.compactMap { $0 as? AnimatedCheckbox }.first?.state, .off)
 
-        let search = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? NSSearchToolbarItem }
+        let search = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? ExpandingSearchItem }
             .first { $0.itemIdentifier.rawValue == "search" }?.searchField)
         search.stringValue = "wearOsMain"
         controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))

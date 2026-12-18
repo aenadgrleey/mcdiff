@@ -5,6 +5,37 @@ import XCTest
 
 final class ToolbarInteractionTests: XCTestCase {
     @MainActor
+    func testRefreshArrowRotatesAndRestoresTheNativeIcon() async throws {
+        _ = NSApplication.shared
+        let item = RefreshToolbarItem()
+        XCTAssertNil(item.view)
+        let idle = try XCTUnwrap(item.image)
+        item.update(home: true, loading: true, enabled: true)
+        XCTAssertFalse(item.isEnabled)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            for _ in 0..<50 where item.image === idle { try await Task.sleep(for: .milliseconds(10)) }
+            let first = try XCTUnwrap(item.image)
+            XCTAssertTrue(first.isTemplate)
+            XCTAssertEqual(first.size, idle.size)
+            for _ in 0..<50 where item.image === first { try await Task.sleep(for: .milliseconds(10)) }
+            let second = try XCTUnwrap(item.image)
+            XCTAssertNotEqual(try XCTUnwrap(first.tiffRepresentation), try XCTUnwrap(second.tiffRepresentation))
+        }
+        let last = item.image
+        item.update(home: true, loading: false, enabled: true)
+        XCTAssertTrue(item.isEnabled)
+        XCTAssertTrue(item.image === last, "Do not snap to the idle arrow when loading finishes")
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            for _ in 0..<50 where item.image === last { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(item.image === idle, "Finish the remaining frames before resting")
+        }
+        for _ in 0..<200 where item.image !== idle { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(item.image === idle)
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertTrue(item.image === idle)
+    }
+
+    @MainActor
     func testSearchIdentifiesPRAndLocalComparison() {
         func snapshot(_ request: ComparisonRequest) -> ReviewSnapshot {
             ReviewSnapshot(request: request, identity: "review", title: "comparison",
@@ -46,32 +77,73 @@ final class ToolbarInteractionTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.delegate = nil; controller.close() }
         let toolbar = try XCTUnwrap(window.toolbar)
+        window.setContentSize(window.minSize)
         for count in [2, 0, 1] {
             try store.saveProgress(ReviewProgress(comments: Array(comments.prefix(count))), identity: snapshot.identity)
-            if controller.screen == .review { controller.showHome() }
+            let chrome = try XCTUnwrap(window.contentView?.superview)
+            chrome.layoutSubtreeIfNeeded()
+            let homeSearch = try XCTUnwrap(controller.home.searchItem.view)
+            let initialX = chrome.convert(homeSearch.bounds, from: homeSearch).minX
+            let homeRefresh = try XCTUnwrap(descendants(of: chrome).first {
+                ["Refresh pull requests (⌘R)", "Updating pull requests…"].contains($0.toolTip ?? "")
+            })
+            XCTAssertEqual(initialX, chrome.convert(homeRefresh.bounds, from: homeRefresh).maxX + 12, accuracy: 2)
+            let open = try XCTUnwrap(descendants(of: chrome).first { $0.toolTip == "Open comparison (⌘O)" })
+            let openX = chrome.convert(open.bounds, from: open).minX
             controller.start(store: store, arguments: ["--repo", directory.path])
+            XCTAssertEqual(controller.reviewDestination.phase, .loading)
+            chrome.layoutSubtreeIfNeeded()
+            let loadingHome = try XCTUnwrap(descendants(of: chrome).first {
+                $0.toolTip == "Home" && !$0.isDescendant(of: window.contentView!)
+            })
+            let loadingRefresh = try XCTUnwrap(descendants(of: chrome).first { $0.toolTip == "Updating comparison…" })
+            let homeFrame = chrome.convert(loadingHome.bounds, from: loadingHome)
+            let refreshFrame = chrome.convert(loadingRefresh.bounds, from: loadingRefresh)
+            XCTAssertEqual(homeFrame.minX, openX, accuracy: 1)
+            XCTAssertEqual(controller.reviewDestination.view.bounds.width, chrome.bounds.width, accuracy: 1)
             for _ in 0..<400 {
                 if controller.isReviewReady { break }
                 try await Task.sleep(for: .milliseconds(10))
             }
             XCTAssertEqual(controller.screen, .review)
-            if count == 2, let chrome = window.contentView?.superview {
+            chrome.layoutSubtreeIfNeeded()
+            let readyHome = try XCTUnwrap(descendants(of: chrome).first {
+                $0.toolTip == "Home" && !$0.isDescendant(of: window.contentView!)
+            })
+            let readyRefresh = try XCTUnwrap(descendants(of: chrome).first { $0.toolTip == "Refresh comparison (⌘R)" })
+            XCTAssertEqual(chrome.convert(readyHome.bounds, from: readyHome), homeFrame)
+            XCTAssertEqual(chrome.convert(readyRefresh.bounds, from: readyRefresh), refreshFrame)
+            let reviewItem = try XCTUnwrap(toolbar.items.compactMap { $0 as? ExpandingSearchItem }.first)
+            let reviewSearch = try XCTUnwrap(reviewItem.view)
+            let searchFrame = chrome.convert(reviewSearch.bounds, from: reviewSearch)
+            XCTAssertEqual(searchFrame.minX, refreshFrame.maxX + 12, accuracy: 2)
+            XCTAssertEqual(searchFrame.width, searchFrame.height, accuracy: 2)
+            if count == 2 {
                 let separator = try XCTUnwrap(toolbar.items.compactMap { $0 as? NSTrackingSeparatorToolbarItem }.first)
                 let split = separator.splitView
-                for width in [CGFloat(300), 350, 280] {
+                for width in [CGFloat(300), 400, 250] {
                     split.setPosition(width, ofDividerAt: separator.dividerIndex)
                     chrome.layoutSubtreeIfNeeded()
                     let refresh = try XCTUnwrap(descendants(of: chrome).first { $0.toolTip == "Refresh comparison (⌘R)" })
                     let home = try XCTUnwrap(descendants(of: chrome).first {
                         $0.toolTip == "Home" && !$0.isDescendant(of: window.contentView!)
                     })
-                    let sidebar = split.subviews[separator.dividerIndex]
-                    let edge = chrome.convert(sidebar.bounds, from: sidebar).maxX
-                    let refreshFrame = chrome.convert(refresh.bounds, from: refresh)
-                    let homeFrame = chrome.convert(home.bounds, from: home)
-                    XCTAssertEqual(refreshFrame.maxX, edge, accuracy: 12, "Sidebar actions must follow the divider")
-                    XCTAssertEqual(homeFrame.maxX, refreshFrame.minX, accuracy: 1)
+                    XCTAssertEqual(chrome.convert(home.bounds, from: home), homeFrame)
+                    XCTAssertEqual(chrome.convert(refresh.bounds, from: refresh), refreshFrame)
+                    XCTAssertEqual(chrome.convert(reviewSearch.bounds, from: reviewSearch), searchFrame)
                 }
+                controller.perform(NSSelectorFromString("findInReview"))
+                chrome.layoutSubtreeIfNeeded()
+                let expanded = chrome.convert(reviewSearch.bounds, from: reviewSearch)
+                let editor = try XCTUnwrap(reviewItem.searchField.currentEditor() as? NSTextView)
+                XCTAssertEqual(expanded.minX, searchFrame.minX, accuracy: 2)
+                XCTAssertEqual(expanded.width, 320, accuracy: 1)
+                XCTAssertEqual(chrome.convert(readyRefresh.bounds, from: readyRefresh), refreshFrame)
+                XCTAssertTrue(toolbar.visibleItems?.contains { $0.itemIdentifier.rawValue == "finish" } == true)
+                XCTAssertTrue(controller.control(reviewItem.searchField, textView: editor,
+                                                 doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+                chrome.layoutSubtreeIfNeeded()
+                XCTAssertEqual(chrome.convert(reviewSearch.bounds, from: reviewSearch), searchFrame)
             }
             let finish = try XCTUnwrap(toolbar.items.last)
             XCTAssertEqual(finish.label, "Finish review")
@@ -109,9 +181,13 @@ final class ToolbarInteractionTests: XCTestCase {
             let markReviewed = try XCTUnwrap(navigation.subitems.last)
             XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(markReviewed.action), to: markReviewed.target, from: markReviewed))
             XCTAssertEqual(try store.loadProgress(identity: snapshot.identity).reviewed[file.path], file.fingerprint)
-            let searchIndex = try XCTUnwrap(toolbar.items.firstIndex { $0 is NSSearchToolbarItem })
+            let searchIndex = try XCTUnwrap(toolbar.items.firstIndex { $0 is ExpandingSearchItem })
             let commentIndex = try XCTUnwrap(toolbar.items.firstIndex { $0 === navigation })
             XCTAssertLessThan(searchIndex, commentIndex)
+            controller.showHome()
+            chrome.layoutSubtreeIfNeeded()
+            let homeX = chrome.convert(homeSearch.bounds, from: homeSearch).minX
+            XCTAssertEqual(homeX, initialX, accuracy: 2)
             XCTAssertFalse(window.isVisible)
         }
     }

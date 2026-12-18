@@ -50,6 +50,7 @@ final class ReviewDestinationController: NSViewController {
     private let spinner = NSProgressIndicator()
     private lazy var retry = Style.button("Retry", target: self, action: #selector(retryAction))
     private lazy var home = Style.button("Home", icon: .home, target: self, action: #selector(homeAction))
+    private lazy var actions = Style.stack([retry, home])
     private var recovery: (() -> Void)?
     private var task: Task<Void, Never>?
     private var generation = UUID()
@@ -62,7 +63,7 @@ final class ReviewDestinationController: NSViewController {
         message.font = .systemFont(ofSize: 13)
         message.textColor = .secondaryLabelColor
         message.maximumNumberOfLines = 0
-        let content = Style.stack([titleLabel, spinner, message, Style.stack([retry, home])],
+        let content = Style.stack([titleLabel, spinner, message, actions],
                                   orientation: .vertical, spacing: 16)
         content.alignment = .centerX
         content.translatesAutoresizingMaskIntoConstraints = false
@@ -179,6 +180,7 @@ final class ReviewDestinationController: NSViewController {
         self.message.stringValue = message
         self.message.toolTip = message
         self.message.isHidden = message.isEmpty
+        actions.isHidden = phase == .loading || (phase == .waiting && actionTitle == nil)
         retry.isHidden = actionTitle == nil
         retry.title = actionTitle ?? "Retry"
         retry.toolTip = retry.title
